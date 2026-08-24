@@ -1,0 +1,137 @@
+name: Temporary public CHZZK reference cancellation
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          fetch-depth: 0
+
+      - name: Guard against rerun
+        id: guard
+        shell: bash
+        run: |
+          if [ -f reference_cancel_output/DONE.txt ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.run == 'true'
+        with:
+          python-version: '3.11'
+
+      - name: Install tools
+        if: steps.guard.outputs.run == 'true'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade pip
+          python -m pip install -q requests m3u8 numpy scipy soundfile yt-dlp curl-cffi deepfilternet-rs
+          python -m py_compile tools/temp_download_chzzk_audio.py tools/temp_reference_cancel.py
+
+      - name: Download CHZZK context
+        if: steps.guard.outputs.run == 'true'
+        shell: bash
+        run: |
+          mkdir -p work output reference_cancel_output
+          python tools/temp_download_chzzk_audio.py \
+            --video-id 14797885 --start 14010 --end 14230 \
+            --output work/chzzk_context.wav \
+            --info output/chzzk_context_info.json \
+            --work-dir work/chzzk_parts
+
+      - name: Download YouTube references
+        if: steps.guard.outputs.run == 'true'
+        shell: bash
+        run: |
+          set -o pipefail
+          download_ref() {
+            local url="$1" stem="$2"
+            rm -f "work/${stem}.wav" "work/${stem}.info.json"
+            if yt-dlp --no-playlist -f "bestaudio[ext=m4a]/bestaudio/best" \
+                -x --audio-format wav --audio-quality 0 --write-info-json \
+                -o "work/${stem}.%(ext)s" "$url"; then return 0; fi
+            for client in web_safari android_vr tv; do
+              rm -f "work/${stem}.wav" "work/${stem}.info.json"
+              if yt-dlp --no-playlist --extractor-args "youtube:player_client=${client}" \
+                  -f "bestaudio/best" -x --audio-format wav --audio-quality 0 \
+                  --write-info-json -o "work/${stem}.%(ext)s" "$url"; then return 0; fi
+            done
+            return 1
+          }
+          download_ref "https://www.youtube.com/watch?v=drryAMQ_dfY" ref1
+          download_ref "https://www.youtube.com/watch?v=n67lKuVXMs8" ref2
+          test -s work/ref1.wav
+          test -s work/ref2.wav
+
+      - name: Cancel references
+        if: steps.guard.outputs.run == 'true'
+        shell: bash
+        run: |
+          python tools/temp_reference_cancel.py \
+            --mix work/chzzk_context.wav --ref1 work/ref1.wav --ref2 work/ref2.wav \
+            --out output --context-start 14010 --target-start 14096 --target-end 14209 \
+            --ref1-rough-start 14029 --ref2-rough-start 14125 \
+            --ref1-name drryAMQ_dfY --ref2-name n67lKuVXMs8
+
+      - name: Optional residual cleanup
+        if: steps.guard.outputs.run == 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          ffmpeg -y -v error -i output/03_reference_cancel_balanced.wav -ac 1 -ar 48000 work/balanced_mono.wav
+          deepfilternet work/balanced_mono.wav work/balanced_df.wav --atten-lim 35
+          ffmpeg -y -v error -i work/balanced_df.wav \
+            -af "highpass=f=75,lowpass=f=11000,acompressor=threshold=-24dB:ratio=2.0:attack=8:release=150:makeup=2,loudnorm=I=-16:LRA=9:TP=-1.5" \
+            -c:a libmp3lame -b:a 192k output/05_balanced_plus_residual_cleanup.mp3
+
+      - name: Publish results to this temporary branch
+        if: steps.guard.outputs.run == 'true'
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          meta={}
+          for stem in ('ref1','ref2'):
+              p=Path('work')/f'{stem}.info.json'
+              if p.exists():
+                  d=json.loads(p.read_text(encoding='utf-8'))
+                  meta[stem]={k:d.get(k) for k in ('id','title','duration','channel','uploader','webpage_url')}
+          Path('output/youtube_reference_metadata.json').write_text(json.dumps(meta,ensure_ascii=False,indent=2),encoding='utf-8')
+          PY
+          cp output/REPORT.txt reference_cancel_output/
+          cp output/diagnostics.json reference_cancel_output/
+          cp output/chzzk_context_info.json reference_cancel_output/
+          cp output/youtube_reference_metadata.json reference_cancel_output/
+          cp output/01_raw.mp3 reference_cancel_output/
+          cp output/02_reference_cancel_conservative.mp3 reference_cancel_output/
+          cp output/03_reference_cancel_balanced.mp3 reference_cancel_output/
+          cp output/03_reference_cancel_balanced.wav reference_cancel_output/
+          cp output/04_reference_cancel_strong.mp3 reference_cancel_output/
+          [ ! -f output/05_balanced_plus_residual_cleanup.mp3 ] || cp output/05_balanced_plus_residual_cleanup.mp3 reference_cancel_output/
+          (cd reference_cancel_output && zip -9 chzzk_14797885_reference_cancel_035456_035649.zip \
+             REPORT.txt diagnostics.json chzzk_context_info.json youtube_reference_metadata.json \
+             01_raw.mp3 02_reference_cancel_conservative.mp3 \
+             03_reference_cancel_balanced.mp3 03_reference_cancel_balanced.wav \
+             04_reference_cancel_strong.mp3 \
+             $(test ! -f 05_balanced_plus_residual_cleanup.mp3 || echo 05_balanced_plus_residual_cleanup.mp3))
+          printf 'completed\n' > reference_cancel_output/DONE.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reference_cancel_output
+          git commit -m "Add temporary reference-cancelled audio [skip reference rerun]"
+          git push origin HEAD:${{ github.event.pull_request.head.ref }}
