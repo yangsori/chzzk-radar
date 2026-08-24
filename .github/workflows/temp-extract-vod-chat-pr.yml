@@ -1,0 +1,182 @@
+name: Temporary PR CHZZK VOD chat extraction
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Extract public VOD chat logs
+        shell: bash
+        run: |
+          cat > /tmp/extract.py <<'PY'
+          import csv
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timezone
+
+          VIDEO_IDS = [14778752, 14797885]
+          OUT = "chzzk_chat_logs"
+          os.makedirs(OUT, exist_ok=True)
+
+          def timestamp(ms):
+              seconds = max(0, int(ms or 0)) // 1000
+              hours, remainder = divmod(seconds, 3600)
+              minutes, seconds = divmod(remainder, 60)
+              return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+          def parse_profile(value):
+              if isinstance(value, dict):
+                  return value
+              try:
+                  parsed = json.loads(value or "{}")
+                  return parsed if isinstance(parsed, dict) else {}
+              except Exception:
+                  return {}
+
+          def get_json(url, headers):
+              last_error = None
+              for attempt in range(10):
+                  try:
+                      request = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return json.loads(response.read().decode("utf-8"))
+                  except urllib.error.HTTPError as error:
+                      last_error = error
+                      body = error.read().decode("utf-8", errors="replace")[:1000]
+                      if error.code not in (429, 500, 502, 503, 504):
+                          raise RuntimeError(f"HTTP {error.code}: {body}") from error
+                  except Exception as error:
+                      last_error = error
+                  time.sleep(min(15, 1.5 * (attempt + 1)))
+              raise RuntimeError(f"Request failed after retries: {last_error}")
+
+          def collect(video_id):
+              base_url = f"https://api.chzzk.naver.com/service/v1/videos/{video_id}/chats"
+              headers = {
+                  "Accept": "application/json, text/plain, */*",
+                  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151.0.0.0 Safari/537.36",
+                  "Referer": f"https://chzzk.naver.com/video/{video_id}",
+                  "Origin": "https://chzzk.naver.com",
+              }
+              cursor = 0
+              visited = set()
+              messages = {}
+              request_count = 0
+
+              while request_count < 30000 and cursor not in visited:
+                  visited.add(cursor)
+                  query = urllib.parse.urlencode({
+                      "playerMessageTime": cursor,
+                      "previousVideoChatSize": 50,
+                  })
+                  data = get_json(f"{base_url}?{query}", headers)
+                  if data.get("code") != 200:
+                      raise RuntimeError(f"API error {data.get('code')}: {data.get('message')}")
+
+                  content = data.get("content") or {}
+                  batch = (content.get("previousVideoChats") or []) + (content.get("videoChats") or [])
+                  for item in batch:
+                      time_ms = int(item.get("playerMessageTime") or 0)
+                      profile = parse_profile(item.get("profile"))
+                      nickname = profile.get("nickname") or "알 수 없음"
+                      text = item.get("content") or ""
+                      key = (
+                          time_ms,
+                          str(item.get("userIdHash") or ""),
+                          str(item.get("messageTypeCode") or ""),
+                          str(item.get("messageStatusType") or ""),
+                          text,
+                      )
+                      messages[key] = {
+                          "video_id": video_id,
+                          "time_ms": time_ms,
+                          "timestamp": timestamp(time_ms),
+                          "nickname": nickname,
+                          "content": text,
+                          "message_type_code": item.get("messageTypeCode"),
+                          "message_status_type": item.get("messageStatusType"),
+                          "is_donation": item.get("messageTypeCode") == 10,
+                      }
+
+                  request_count += 1
+                  next_cursor = content.get("nextPlayerMessageTime")
+                  if request_count % 100 == 0:
+                      print(video_id, request_count, len(messages), timestamp(cursor), flush=True)
+                  if next_cursor is None or int(next_cursor) <= cursor:
+                      break
+                  cursor = int(next_cursor)
+                  time.sleep(0.12)
+
+              rows = sorted(messages.values(), key=lambda row: (row["time_ms"], row["nickname"], row["content"]))
+              print(f"{video_id}: {len(rows)} messages, {request_count} requests", flush=True)
+              return rows, request_count
+
+          combined = []
+          summary = {
+              "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+              "videos": [],
+          }
+
+          for video_id in VIDEO_IDS:
+              rows, request_count = collect(video_id)
+              combined.extend(rows)
+
+              with open(f"{OUT}/chat_{video_id}.txt", "w", encoding="utf-8") as file:
+                  for row in rows:
+                      donation = "[후원] " if row["is_donation"] else ""
+                      file.write(f"[{row['timestamp']}] {donation}{row['nickname']}: {row['content']}\n")
+
+              fields = [
+                  "video_id", "time_ms", "timestamp", "nickname", "content",
+                  "message_type_code", "message_status_type", "is_donation",
+              ]
+              with open(f"{OUT}/chat_{video_id}.csv", "w", encoding="utf-8-sig", newline="") as file:
+                  writer = csv.DictWriter(file, fieldnames=fields)
+                  writer.writeheader()
+                  writer.writerows(rows)
+
+              with open(f"{OUT}/chat_{video_id}.json", "w", encoding="utf-8") as file:
+                  json.dump(rows, file, ensure_ascii=False, indent=2)
+
+              summary["videos"].append({
+                  "video_id": video_id,
+                  "message_count": len(rows),
+                  "request_count": request_count,
+                  "first_timestamp": rows[0]["timestamp"] if rows else None,
+                  "last_timestamp": rows[-1]["timestamp"] if rows else None,
+              })
+
+          with open(f"{OUT}/chat_all.txt", "w", encoding="utf-8") as file:
+              current_video = None
+              for row in combined:
+                  if row["video_id"] != current_video:
+                      current_video = row["video_id"]
+                      file.write(f"\n===== CHZZK VIDEO {current_video} =====\n")
+                  donation = "[후원] " if row["is_donation"] else ""
+                  file.write(f"[{row['timestamp']}] {donation}{row['nickname']}: {row['content']}\n")
+
+          with open(f"{OUT}/summary.json", "w", encoding="utf-8") as file:
+              json.dump(summary, file, ensure_ascii=False, indent=2)
+
+          print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+          PY
+          python /tmp/extract.py
+
+      - name: Upload chat logs
+        uses: actions/upload-artifact@v4
+        with:
+          name: chzzk-chat-14778752-14797885
+          path: chzzk_chat_logs/
+          if-no-files-found: error
+          retention-days: 1
