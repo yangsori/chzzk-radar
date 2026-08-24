@@ -1,0 +1,110 @@
+name: Temporary locate CHZZK weed-farm clip
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/temp-locate-weed-clip.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  transcribe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          python -m pip install --upgrade pip
+          python -m pip install --upgrade yt-dlp faster-whisper
+
+      - name: Download candidate audio sections
+        shell: bash
+        run: |
+          set -euxo pipefail
+          URL='https://chzzk.naver.com/video/14778752'
+          mkdir -p output
+          yt-dlp --skip-download --print '%(title)s | %(duration_string)s | %(channel)s' "$URL" | tee output/metadata.txt
+          yt-dlp --no-playlist --download-sections '*03:10:00-03:22:00' --force-keyframes-at-cuts \
+            -f 'bestaudio/best' -x --audio-format wav -o 'output/section_031000_032200.%(ext)s' "$URL"
+          yt-dlp --no-playlist --download-sections '*03:32:00-03:44:00' --force-keyframes-at-cuts \
+            -f 'bestaudio/best' -x --audio-format wav -o 'output/section_033200_034400.%(ext)s' "$URL"
+          ffmpeg -y -i output/section_031000_032200.wav -c:a libmp3lame -b:a 48k output/section_031000_032200.mp3
+          ffmpeg -y -i output/section_033200_034400.wav -c:a libmp3lame -b:a 48k output/section_033200_034400.mp3
+
+      - name: Transcribe candidate sections
+        shell: bash
+        run: |
+          cat > /tmp/transcribe.py <<'PY'
+          from faster_whisper import WhisperModel
+          from pathlib import Path
+
+          sections = [
+              (Path('output/section_031000_032200.wav'), 3*3600 + 10*60),
+              (Path('output/section_033200_034400.wav'), 3*3600 + 32*60),
+          ]
+
+          def fmt(sec: float) -> str:
+              total_ms = max(0, int(round(sec * 1000)))
+              total_s, ms = divmod(total_ms, 1000)
+              h, rem = divmod(total_s, 3600)
+              m, s = divmod(rem, 60)
+              return f'{h:02d}:{m:02d}:{s:02d}.{ms:03d}'
+
+          model = WhisperModel('small', device='cpu', compute_type='int8')
+          combined = []
+
+          for audio, offset in sections:
+              segments, info = model.transcribe(
+                  str(audio),
+                  language='ko',
+                  beam_size=5,
+                  best_of=5,
+                  vad_filter=True,
+                  vad_parameters={'min_silence_duration_ms': 300},
+                  word_timestamps=True,
+                  condition_on_previous_text=True,
+              )
+              lines = [f'# {audio.name}', f'# language={info.language} probability={info.language_probability:.4f}']
+              for seg in segments:
+                  text = seg.text.strip()
+                  if not text:
+                      continue
+                  line = f'[{fmt(offset + seg.start)} --> {fmt(offset + seg.end)}] {text}'
+                  lines.append(line)
+                  combined.append(line)
+                  if seg.words:
+                      words = ' '.join(
+                          f'{w.word.strip()}@{fmt(offset + w.start)}'
+                          for w in seg.words if w.word.strip()
+                      )
+                      if words:
+                          lines.append('  WORDS: ' + words)
+              audio.with_suffix('.transcript.txt').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+          Path('output/transcript_combined.txt').write_text('\n'.join(combined) + '\n', encoding='utf-8')
+          PY
+          python /tmp/transcribe.py
+          grep -Ein '떨|농사|눈.?감|봐.?주|괜찮|비밀|경찰|뿍|북분|운영자|신고|딸기|작물' output/*.transcript.txt output/transcript_combined.txt | tee output/keyword_hits.txt || true
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: chzzk-14778752-clip-location-transcript
+          path: |
+            output/metadata.txt
+            output/*.transcript.txt
+            output/transcript_combined.txt
+            output/keyword_hits.txt
+            output/*.mp3
+          if-no-files-found: error
+          retention-days: 1
