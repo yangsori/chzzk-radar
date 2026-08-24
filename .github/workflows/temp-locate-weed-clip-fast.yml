@@ -1,0 +1,59 @@
+name: Temporary fast locate CHZZK weed-farm clip
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/temp-locate-weed-clip-fast.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  transcribe-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install -q --upgrade yt-dlp faster-whisper
+      - name: Download focused section
+        run: |
+          mkdir -p output
+          URL='https://chzzk.naver.com/video/14778752'
+          yt-dlp --no-playlist --download-sections '*03:33:10-03:36:10' \
+            -f 'worst[protocol*=m3u8]/worst' -x --audio-format wav \
+            -o 'output/focused.%(ext)s' "$URL"
+          ffmpeg -y -i output/focused.wav -c:a libmp3lame -b:a 48k output/focused.mp3
+      - name: Transcribe
+        run: |
+          cat > /tmp/t.py <<'PY'
+          from faster_whisper import WhisperModel
+          from pathlib import Path
+          OFFSET = 3*3600 + 33*60 + 10
+          def fmt(x):
+              ms=int(round(max(0,x)*1000)); sec,ms=divmod(ms,1000); h,rem=divmod(sec,3600); m,s=divmod(rem,60)
+              return f'{h:02d}:{m:02d}:{s:02d}.{ms:03d}'
+          model=WhisperModel('base', device='cpu', compute_type='int8')
+          segs,info=model.transcribe('output/focused.wav', language='ko', beam_size=5, word_timestamps=True, vad_filter=True)
+          lines=[]
+          for seg in segs:
+              text=seg.text.strip()
+              if text:
+                  lines.append(f'[{fmt(OFFSET+seg.start)} --> {fmt(OFFSET+seg.end)}] {text}')
+                  if seg.words:
+                      lines.append('  WORDS: '+' '.join(f'{w.word.strip()}@{fmt(OFFSET+w.start)}' for w in seg.words if w.word.strip()))
+          Path('output/focused_transcript.txt').write_text('\n'.join(lines)+'\n',encoding='utf-8')
+          print('\n'.join(lines))
+          PY
+          python /tmp/t.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chzzk-focused-clip-location
+          path: output/
+          retention-days: 1
